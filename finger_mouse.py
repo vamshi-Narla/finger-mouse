@@ -325,3 +325,20 @@ if __name__ == "__main__":
         FingerMouse().run()
     except Exception as e:
         print("Error:", e)
+def calibrate_hand(self, lm):
+    try:
+        wrist = lm[0]
+        middle_tip = lm[12]
+
+        hand_size = (
+            (wrist.x - middle_tip.x) ** 2 +
+            (wrist.y - middle_tip.y) ** 2
+        ) ** 0.5
+
+        self.hand_scale = hand_size / self.reference_hand_size
+        self.calibrated = True
+
+        print(f"Calibrated Hand Scale: {self.hand_scale:.2f}")
+
+    except Exception as e:
+        print("Calibration Failed:", e)
