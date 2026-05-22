@@ -1,319 +1,353 @@
 import cv2
-import mediapipe as mp
-import pyautogui
 import time
-from collections import deque
+import numpy as np
+import pyautogui
+import mediapipe as mp
 
+from collections import deque
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
 
-class FingerMouse:
+class AdvancedFingerMouse:
     def __init__(self):
+        # ================= CAMERA =================
         self.cap = cv2.VideoCapture(0)
+
         if not self.cap.isOpened():
-            raise RuntimeError("Could not open webcam. Check camera permissions.")
+            raise RuntimeError("Webcam not detected")
+
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
         self.cap.set(cv2.CAP_PROP_FPS, 30)
 
+        # ================= PYAUTOGUI =================
         pyautogui.FAILSAFE = False
         pyautogui.PAUSE = 0
 
-        # Cursor movement settings
-        self.smoothing_alpha = 0.3
-        self.speed_gain_y = 1200.0
-        self.speed_gain_x = 1200.0
+        self.screen_w, self.screen_h = pyautogui.size()
 
-        # Dead-zone (stop area)
-        self.zone_top = 0.35
-        self.zone_bottom = 0.65
-        self.zone_left = 0.35
-        self.zone_right = 0.65
+        # ================= CURSOR SETTINGS =================
+        self.smooth_factor = 0.25
+        self.move_speed = 1800
+        self.drag_mode = False
 
-        self.speed_buffer_y = deque(maxlen=5)
-        self.speed_buffer_x = deque(maxlen=5)
-        self.smoothed_speed_y = 0.0
-        self.smoothed_speed_x = 0.0
+        self.prev_x = 0
+        self.prev_y = 0
 
-        # Pinch threshold
-        self.pinch_thresh_min = 0.035
-        self.pinch_factor = 0.75
-
-        # Mouse hold state
-        self.holding_mouse = False
-
-        # Click cooldown
-        self.last_click_time = 0
-        self.click_cooldown = 0.4
-
-        # Finger smoothing buffers
-        self.finger_buffers = {
-            "thumb": deque(maxlen=5),
-            "index": deque(maxlen=5),
-            "middle": deque(maxlen=5),
-            "ring": deque(maxlen=5),
-            "pinky": deque(maxlen=5),
+        # Dead zone
+        self.zone = {
+            "left": 0.35,
+            "right": 0.65,
+            "top": 0.35,
+            "bottom": 0.65
         }
 
-        # Load model
-        base_options = python.BaseOptions(model_asset_path="hand_landmarker.task")
+        # ================= CLICK SETTINGS =================
+        self.click_cooldown = 0.4
+        self.last_click = 0
+
+        self.scroll_cooldown = 0.15
+        self.last_scroll = 0
+
+        # ================= SMOOTHING =================
+        self.speed_x = deque(maxlen=5)
+        self.speed_y = deque(maxlen=5)
+
+        self.finger_memory = {
+            finger: deque(maxlen=5)
+            for finger in ["thumb", "index", "middle", "ring", "pinky"]
+        }
+
+        # ================= MEDIAPIPE =================
+        base_options = python.BaseOptions(
+            model_asset_path="hand_landmarker.task"
+        )
+
         options = vision.HandLandmarkerOptions(
             base_options=base_options,
             running_mode=vision.RunningMode.VIDEO,
             num_hands=1,
-            min_hand_detection_confidence=0.5,
-            min_hand_presence_confidence=0.5,
-            min_tracking_confidence=0.5,
+            min_hand_detection_confidence=0.6,
+            min_tracking_confidence=0.6,
+            min_hand_presence_confidence=0.6
         )
+
         self.detector = vision.HandLandmarker.create_from_options(options)
 
         self.start_time = time.time()
-        self.prev_time = self.start_time
+        self.prev_frame = time.time()
 
-    def finger_up(self, lm, tip, pip):
-        try:
-            return lm[tip].y < lm[pip].y - 0.01
-        except Exception:
-            return False
+    # ==========================================================
+    # Finger Detection
+    # ==========================================================
+    def is_finger_up(self, lm, tip, pip):
+        return lm[tip].y < lm[pip].y - 0.01
 
-    def detect_fingers(self, lm, handedness_name=None):
-        try:
-            index_up = self.finger_up(lm, 8, 6)
-            middle_up = self.finger_up(lm, 12, 10)
-            ring_up = self.finger_up(lm, 16, 14)
-            pinky_up = self.finger_up(lm, 20, 18)
+    def detect_fingers(self, lm):
+        thumb = lm[4].x < lm[3].x
 
-            thumb_dist = ((lm[4].x - lm[2].x) ** 2 + (lm[4].y - lm[2].y) ** 2) ** 0.5
-            thumb_side = lm[4].x - lm[2].x
-            thumb_up = thumb_dist > 0.05
+        fingers = {
+            "thumb": thumb,
+            "index": self.is_finger_up(lm, 8, 6),
+            "middle": self.is_finger_up(lm, 12, 10),
+            "ring": self.is_finger_up(lm, 16, 14),
+            "pinky": self.is_finger_up(lm, 20, 18),
+        }
 
-            if handedness_name:
-                if handedness_name.lower().startswith("right"):
-                    thumb_up = thumb_up and thumb_side < -0.01
-                elif handedness_name.lower().startswith("left"):
-                    thumb_up = thumb_up and thumb_side > 0.01
+        return self.smooth_fingers(fingers)
 
-            return {
-                "thumb": thumb_up,
-                "index": index_up,
-                "middle": middle_up,
-                "ring": ring_up,
-                "pinky": pinky_up,
-            }
+    def smooth_fingers(self, fingers):
+        result = {}
 
-        except Exception:
-            return {
-                "thumb": False,
-                "index": False,
-                "middle": False,
-                "ring": False,
-                "pinky": False,
-            }
+        for finger, state in fingers.items():
+            self.finger_memory[finger].append(state)
 
-    def smooth_fingers(self, states):
-        out = {}
-        for k, v in states.items():
-            self.finger_buffers[k].append(bool(v))
-            votes = sum(1 for x in self.finger_buffers[k] if x)
-            out[k] = votes >= (len(self.finger_buffers[k]) // 2 + 1)
-        return out
+            votes = sum(self.finger_memory[finger])
 
-    def dynamic_pinch_thresh(self, lm):
-        try:
-            scale = ((lm[5].x - lm[17].x) ** 2 + (lm[5].y - lm[17].y) ** 2) ** 0.5
-            return max(self.pinch_thresh_min, self.pinch_factor * scale)
-        except Exception:
-            return self.pinch_thresh_min
+            result[finger] = votes > len(self.finger_memory[finger]) // 2
 
-    def compute_velocity(self, x_norm, y_norm, dt):
-        # Vertical
-        if y_norm < self.zone_top:
-            deflect_y = (self.zone_top - y_norm) / self.zone_top
-            target_speed_y = -self.speed_gain_y * deflect_y
-            status_y = "Up"
-        elif y_norm > self.zone_bottom:
-            deflect_y = (y_norm - self.zone_bottom) / (1.0 - self.zone_bottom)
-            target_speed_y = self.speed_gain_y * deflect_y
-            status_y = "Down"
-        else:
-            target_speed_y = 0.0
-            status_y = "StopY"
+        return result
 
-        self.smoothed_speed_y = (
-            (1 - self.smoothing_alpha) * self.smoothed_speed_y
-            + self.smoothing_alpha * target_speed_y
-        )
-        self.speed_buffer_y.append(self.smoothed_speed_y)
-        avg_speed_y = sum(self.speed_buffer_y) / max(1, len(self.speed_buffer_y))
-        dy = int(avg_speed_y * dt)
+    # ==========================================================
+    # Distance
+    # ==========================================================
+    def distance(self, p1, p2):
+        return np.hypot(p1.x - p2.x, p1.y - p2.y)
+
+    # ==========================================================
+    # Cursor Movement
+    # ==========================================================
+    def move_cursor(self, x, y, dt):
+        dx = dy = 0
 
         # Horizontal
-        if x_norm < self.zone_left:
-            deflect_x = (self.zone_left - x_norm) / self.zone_left
-            target_speed_x = -self.speed_gain_x * deflect_x
-            status_x = "Left"
-        elif x_norm > self.zone_right:
-            deflect_x = (x_norm - self.zone_right) / (1.0 - self.zone_right)
-            target_speed_x = self.speed_gain_x * deflect_x
-            status_x = "Right"
-        else:
-            target_speed_x = 0.0
-            status_x = "StopX"
+        if x < self.zone["left"]:
+            power = (self.zone["left"] - x) / self.zone["left"]
+            dx = -power * self.move_speed
 
-        self.smoothed_speed_x = (
-            (1 - self.smoothing_alpha) * self.smoothed_speed_x
-            + self.smoothing_alpha * target_speed_x
+        elif x > self.zone["right"]:
+            power = (x - self.zone["right"]) / (1 - self.zone["right"])
+            dx = power * self.move_speed
+
+        # Vertical
+        if y < self.zone["top"]:
+            power = (self.zone["top"] - y) / self.zone["top"]
+            dy = -power * self.move_speed
+
+        elif y > self.zone["bottom"]:
+            power = (y - self.zone["bottom"]) / (1 - self.zone["bottom"])
+            dy = power * self.move_speed
+
+        self.speed_x.append(dx)
+        self.speed_y.append(dy)
+
+        avg_dx = int(sum(self.speed_x) / len(self.speed_x) * dt)
+        avg_dy = int(sum(self.speed_y) / len(self.speed_y) * dt)
+
+        if avg_dx or avg_dy:
+            pyautogui.moveRel(avg_dx, avg_dy)
+
+        return avg_dx, avg_dy
+
+    # ==========================================================
+    # Gesture Actions
+    # ==========================================================
+    def handle_gestures(self, lm, fingers):
+        action = ""
+
+        thumb = lm[4]
+        index = lm[8]
+        middle = lm[12]
+
+        # ================= LEFT CLICK =================
+        pinch_index = self.distance(thumb, index)
+
+        if pinch_index < 0.04:
+            if time.time() - self.last_click > self.click_cooldown:
+                pyautogui.click()
+                self.last_click = time.time()
+                action = "Left Click"
+
+        # ================= RIGHT CLICK =================
+        pinch_middle = self.distance(thumb, middle)
+
+        if pinch_middle < 0.04:
+            if time.time() - self.last_click > self.click_cooldown:
+                pyautogui.rightClick()
+                self.last_click = time.time()
+                action = "Right Click"
+
+        # ================= DRAG MODE =================
+        all_up = all(fingers.values())
+
+        if all_up and not self.drag_mode:
+            pyautogui.mouseDown()
+            self.drag_mode = True
+            action = "Drag Start"
+
+        elif not all_up and self.drag_mode:
+            pyautogui.mouseUp()
+            self.drag_mode = False
+            action = "Drag Stop"
+
+        # ================= SCROLL =================
+        only_index = (
+            fingers["index"]
+            and not fingers["middle"]
+            and not fingers["ring"]
+            and not fingers["pinky"]
         )
-        self.speed_buffer_x.append(self.smoothed_speed_x)
-        avg_speed_x = sum(self.speed_buffer_x) / max(1, len(self.speed_buffer_x))
-        dx = int(avg_speed_x * dt)
 
-        if status_x.startswith("Stop") and status_y.startswith("Stop"):
-            status = "Stopped"
-        else:
-            status = f"Moving {status_y}+{status_x}"
+        if only_index:
+            if time.time() - self.last_scroll > self.scroll_cooldown:
+                pyautogui.scroll(80)
+                self.last_scroll = time.time()
+                action = "Scroll Up"
 
-        return dx, dy, status
+        only_middle = (
+            fingers["middle"]
+            and not fingers["index"]
+            and not fingers["ring"]
+            and not fingers["pinky"]
+        )
 
+        if only_middle:
+            if time.time() - self.last_scroll > self.scroll_cooldown:
+                pyautogui.scroll(-80)
+                self.last_scroll = time.time()
+                action = "Scroll Down"
+
+        return action
+
+    # ==========================================================
+    # Draw UI
+    # ==========================================================
+    def draw_ui(self, frame, fingers, action, fps):
+        h, w, _ = frame.shape
+
+        # Dead zone box
+        cv2.rectangle(
+            frame,
+            (int(w * self.zone["left"]), int(h * self.zone["top"])),
+            (int(w * self.zone["right"]), int(h * self.zone["bottom"])),
+            (0, 255, 255),
+            2
+        )
+
+        # Finger status
+        y = 40
+
+        for finger, state in fingers.items():
+            color = (0, 255, 0) if state else (0, 0, 255)
+
+            cv2.putText(
+                frame,
+                f"{finger.upper()} : {'UP' if state else 'DOWN'}",
+                (20, y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                color,
+                2
+            )
+
+            y += 28
+
+        # Action
+        cv2.putText(
+            frame,
+            f"ACTION : {action}",
+            (20, y + 20),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (255, 255, 0),
+            2
+        )
+
+        # FPS
+        cv2.putText(
+            frame,
+            f"FPS : {fps}",
+            (20, y + 55),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0, 255, 255),
+            2
+        )
+
+    # ==========================================================
+    # MAIN LOOP
+    # ==========================================================
     def run(self):
         while True:
             ok, frame = self.cap.read()
+
             if not ok:
                 break
 
             frame = cv2.flip(frame, 1)
-            h, w, _ = frame.shape
 
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+
+            mp_image = mp.Image(
+                image_format=mp.ImageFormat.SRGB,
+                data=rgb
+            )
 
             now = time.time()
-            timestamp_ms = int((now - self.start_time) * 1000)
 
-            dt = min(0.05, max(1e-3, now - self.prev_time))
-            self.prev_time = now
+            dt = min(0.05, max(0.001, now - self.prev_frame))
 
-            result = self.detector.detect_for_video(mp_image, timestamp_ms)
+            self.prev_frame = now
 
-            status_action = ""
-            status = "No Hand"
-            dx_pixels = 0
-            dy_pixels = 0
+            fps = int(1 / dt)
 
-            if result and result.hand_landmarks:
+            timestamp = int((now - self.start_time) * 1000)
+
+            result = self.detector.detect_for_video(mp_image, timestamp)
+
+            action = "Idle"
+
+            fingers = {
+                "thumb": False,
+                "index": False,
+                "middle": False,
+                "ring": False,
+                "pinky": False
+            }
+
+            if result.hand_landmarks:
                 lm = result.hand_landmarks[0]
 
-                handedness_name = None
-                try:
-                    if result.handedness and result.handedness[0]:
-                        handedness_name = result.handedness[0][0].category_name
-                except Exception:
-                    handedness_name = None
+                fingers = self.detect_fingers(lm)
 
-                idx = lm[8]
-                x_px = int(idx.x * w)
-                y_px = int(idx.y * h)
+                # Move cursor using index finger
+                index_tip = lm[8]
 
-                cv2.circle(frame, (x_px, y_px), 6, (0, 255, 0), -1)
+                self.move_cursor(index_tip.x, index_tip.y, dt)
 
-                # Dead-zone lines
-                y_top = int(self.zone_top * h)
-                y_bottom = int(self.zone_bottom * h)
-                x_left = int(self.zone_left * w)
-                x_right = int(self.zone_right * w)
+                # Actions
+                action = self.handle_gestures(lm, fingers)
 
-                cv2.line(frame, (0, y_top), (w, y_top), (0, 255, 255), 2)
-                cv2.line(frame, (0, y_bottom), (w, y_bottom), (0, 255, 255), 2)
-                cv2.line(frame, (x_left, 0), (x_left, h), (0, 255, 255), 2)
-                cv2.line(frame, (x_right, 0), (x_right, h), (0, 255, 255), 2)
+                # Draw landmarks
+                for point in lm:
+                    x = int(point.x * frame.shape[1])
+                    y = int(point.y * frame.shape[0])
 
-                # Finger states
-                finger_states = self.detect_fingers(lm, handedness_name)
-                smooth_states = self.smooth_fingers(finger_states)
+                    cv2.circle(frame, (x, y), 4, (0, 255, 0), -1)
 
-                # Display finger states
-                info_y = 70
-                for name, up in [
-                    ("Thumb", smooth_states["thumb"]),
-                    ("Index", smooth_states["index"]),
-                    ("Middle", smooth_states["middle"]),
-                    ("Ring", smooth_states["ring"]),
-                    ("Pinky", smooth_states["pinky"]),
-                ]:
-                    color = (0, 255, 0) if up else (0, 0, 255)
-                    cv2.putText(frame, f"{name}: {'UP' if up else 'DOWN'}",
-                                (20, info_y), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
-                    info_y += 24
+            self.draw_ui(frame, fingers, action, fps)
 
-                # Check if all 5 fingers up
-                all_fingers_up = all([
-                    smooth_states["thumb"],
-                    smooth_states["index"],
-                    smooth_states["middle"],
-                    smooth_states["ring"],
-                    smooth_states["pinky"]
-                ])
-
-                # Hold mouse if all fingers up
-                if all_fingers_up:
-                    if not self.holding_mouse:
-                        try:
-                            pyautogui.mouseDown()
-                            self.holding_mouse = True
-                            status_action = "Mouse HOLD (5 Fingers)"
-                        except Exception:
-                            pass
-                    else:
-                        status_action = "Holding..."
-                else:
-                    if self.holding_mouse:
-                        try:
-                            pyautogui.mouseUp()
-                            self.holding_mouse = False
-                            status_action = "Mouse Released"
-                        except Exception:
-                            pass
-
-                # Thumb + Middle pinch = click
-                thumb_tip = lm[4]
-                middle_tip = lm[12]
-                dm = ((thumb_tip.x - middle_tip.x) ** 2 + (thumb_tip.y - middle_tip.y) ** 2) ** 0.5
-                pth = self.dynamic_pinch_thresh(lm)
-
-                if dm < pth:
-                    if time.time() - self.last_click_time > self.click_cooldown:
-                        try:
-                            pyautogui.click()
-                            self.last_click_time = time.time()
-                            status_action = "Click (Thumb+Middle)"
-                        except Exception:
-                            pass
-
-                # Compute movement
-                dx_pixels, dy_pixels, status = self.compute_velocity(idx.x, idx.y, dt)
-
-            # Move cursor
-            try:
-                if dx_pixels != 0 or dy_pixels != 0:
-                    pyautogui.moveRel(dx_pixels, dy_pixels)
-            except Exception:
-                pass
-
-            cv2.putText(frame, status, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (50, 220, 255), 2)
-            if status_action:
-                cv2.putText(frame, status_action, (20, 68), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 180), 2)
-
-            cv2.imshow("Finger Mouse - 5 Fingers Hold", frame)
+            cv2.imshow("Advanced AI Finger Mouse", frame)
 
             key = cv2.waitKey(1) & 0xFF
+
             if key == 27:
                 break
 
-        # Release mouse if program exits while holding
-        if self.holding_mouse:
-            try:
-                pyautogui.mouseUp()
-            except Exception:
-                pass
+        # Cleanup
+        if self.drag_mode:
+            pyautogui.mouseUp()
 
         self.detector.close()
         self.cap.release()
@@ -322,6 +356,7 @@ class FingerMouse:
 
 if __name__ == "__main__":
     try:
-        FingerMouse().run()
+        AdvancedFingerMouse().run()
+
     except Exception as e:
-        print("Error:", e)
+        print(f"Error : {e}")
